@@ -1,0 +1,7 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+properties_2016.csv
+properties_2017.csv
+data/*.parquet

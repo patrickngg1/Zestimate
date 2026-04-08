@@ -1,0 +1,3 @@
+experiment,rows,cv_mae_mean,cv_mae_std
+A — 2016 only,90275,0.0672,0.0009
+B — 2016+2017 combined,167888,0.0681,0.0008

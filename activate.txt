@@ -1,0 +1,9 @@
+python -m venv venv
+
+source venv/bin/activate
+
+pip install "dask[dataframe]" lightgbm xgboost catboost shap \
+    folium branca scikit-learn pandas numpy \
+    matplotlib seaborn pyarrow jupyter
+
+

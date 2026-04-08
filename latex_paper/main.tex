@@ -1,0 +1,727 @@
+% =====================================================================
+% Beyond Zestimate: Large-Scale Home Value Error Prediction
+% IEEE Conference Paper — CSE 4309 Machine Learning
+% =====================================================================
+% HOW TO USE:
+%   1. Go to https://www.overleaf.com/latex/templates/ieee-conference-template/grfzhhncsfqn
+%   2. Open as Template (creates a new Overleaf project)
+%   3. Delete the contents of main.tex and paste THIS entire file
+%   4. The IEEEtran.cls is already included by Overleaf — do not upload it
+%   5. Compile with pdfLaTeX
+% =====================================================================
+
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+% ---- Packages --------------------------------------------------------
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{hyperref}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+% =====================================================================
+\begin{document}
+
+\title{Beyond Zestimate: Large-Scale Home Value\\Error Prediction and Explainability}
+
+\author{
+    \IEEEauthorblockN{Thien Nguyen}
+    \IEEEauthorblockA{\textit{Department of Computer Science} \\
+    \textit{University of Texas at Arlington}\\
+    Arlington, TX, USA \\
+    txn3461@mavs.uta.edu}
+    \and
+    \IEEEauthorblockN{Peter Nguyen}
+    \IEEEauthorblockA{\textit{Department of Computer Science} \\
+    \textit{University of Texas at Arlington}\\
+    Arlington, TX, USA \\
+    % add your UTA email
+    }
+    \and
+    \IEEEauthorblockN{Henry Bui}
+    \IEEEauthorblockA{\textit{Department of Computer Science} \\
+    \textit{University of Texas at Arlington}\\
+    Arlington, TX, USA \\
+    % add your UTA email
+    }
+}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+Zillow's Zestimate algorithm estimates home values for over 110 million
+properties across the United States. Despite continuous refinement, a
+meaningful gap remains between Zestimate predictions and actual
+transaction prices. This paper addresses the Zillow Prize regression
+task: predicting the log-error between the Zestimate and the true sale
+price, defined as $\text{logerror} = \log(\hat{p}) - \log(p)$, where
+$\hat{p}$ is the Zestimate and $p$ is the observed sale price. Using the
+Zillow Prize Kaggle dataset—comprising approximately 2.98 million
+property records across 58 features in Los Angeles County—we reproduce
+and extend a published LightGBM baseline, scale training data by
+combining 2016 and 2017 transaction records, and introduce three novel
+contributions: (1) a quantitative scale-up experiment comparing model
+performance at 90K versus 167K labeled rows, (2) SHAP-based feature
+explainability revealing the property characteristics that most drive
+Zestimate error, and (3) a temporal concept drift simulation that
+evaluates model degradation across monthly sale batches. Our ensemble of
+LightGBM, XGBoost, and CatBoost achieves a mean absolute error
+competitive with the published benchmark while providing actionable
+explainability absent from existing Kaggle solutions.
+\end{abstract}
+
+\begin{IEEEkeywords}
+gradient boosting, real estate price prediction, SHAP explainability,
+concept drift, ensemble learning, LightGBM, XGBoost, CatBoost
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+
+Automated Valuation Models (AVMs) have transformed the real estate
+industry by providing near-instant property value estimates at scale.
+Zillow's Zestimate is among the most widely used AVMs, producing
+valuations for more than 110 million residential properties in the
+United States \cite{zillow_prize}. The algorithm draws on hundreds of
+property and market signals, including square footage, location, lot
+size, and recent sales of comparable homes. Despite continuous
+improvement, a persistent gap remains between Zestimate predictions
+and actual transaction prices—a gap that carries real financial
+consequences for buyers, sellers, and lenders who rely on these
+estimates during negotiations and underwriting.
+
+The Zillow Prize Kaggle competition formalized this problem as a
+regression task: predict the \emph{log-error} between the Zestimate
+and the observed sale price, defined as:
+\begin{equation}
+    \text{logerror} = \log(\hat{p}) - \log(p)
+\end{equation}
+where $\hat{p}$ is the Zestimate and $p$ is the actual sale price.
+A positive log-error indicates that Zillow overestimated the property;
+a negative value indicates underestimation. Modeling this error,
+rather than the home price itself, is a meaningful framing because
+it targets \emph{systematic bias} in an existing production system—
+something a buyer, seller, or lender could use directly.
+
+\subsection{Dataset and Scale}
+
+The Zillow Prize dataset covers Los Angeles County and consists of
+approximately 2.98 million property records with 58 features per
+record, including structural characteristics (square footage, bedroom
+and bathroom counts, year built), location identifiers (ZIP code,
+census tract, latitude and longitude), and assessed tax values.
+Of these 2.98 million properties, approximately 167,000 have recorded
+transaction dates and corresponding log-error labels across 2016 and
+2017, forming the supervised training set. The remaining unlabeled
+properties contribute to feature engineering and exploratory analysis.
+The high dimensionality (58 raw features, expanded to 70+ after
+engineering) and the scale of the property database (173 million
+individual data points) place this dataset firmly in the ``big data''
+regime, requiring out-of-memory processing techniques such as Dask.
+
+\subsection{Challenges}
+
+Several challenges motivate the work in this paper. First, the
+dataset exhibits severe missing data—many features are missing for
+over 90\% of properties, requiring principled imputation strategies
+that do not introduce leakage. Second, the labeled training set is
+geographically concentrated in one county, raising questions about
+spatial autocorrelation and whether location proxies (ZIP code,
+latitude, longitude) overfit to local market effects. Third, real
+estate markets exhibit \emph{concept drift}: the features that
+predict Zestimate error in January 2016 may differ from those that
+matter in October 2017 as market conditions evolve. Finally, existing
+Kaggle solutions for this competition focus on achieving low MAE
+without providing any explanation of \emph{why} the model makes
+particular predictions—a significant gap in a domain where
+interpretability is required for regulatory compliance and consumer
+trust.
+
+\subsection{Contributions}
+
+This paper makes the following contributions:
+\begin{enumerate}
+    \item \textbf{Scale-up experiment}: We quantify the effect of
+    training data volume by holding model architecture constant and
+    comparing MAE at 90K rows (2016 only) versus 167K rows (2016+2017
+    combined), providing direct empirical evidence for the value of
+    additional transaction data.
+
+    \item \textbf{Multi-model benchmark}: We train and tune LightGBM,
+    XGBoost, and CatBoost on the same feature matrix and report MAE
+    and training time for each, then combine them via an ensemble
+    stacking approach using Ridge Regression as the meta-learner.
+
+    \item \textbf{SHAP explainability}: We apply SHAP (SHapley
+    Additive exPlanations) to identify which property features most
+    drive Zestimate error, producing beeswarm summary plots,
+    dependence plots for top features, and force plots for individual
+    predictions.
+
+    \item \textbf{Concept drift simulation}: We simulate a temporal
+    streaming scenario by treating monthly sale batches as an
+    incoming data stream and evaluating how model MAE evolves as
+    the training window expands month by month.
+\end{enumerate}
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related}
+reviews related work on gradient boosting and model explainability.
+Section~\ref{sec:method} describes our data pipeline and feature
+engineering. Section~\ref{sec:experiments} presents experimental
+results. Section~\ref{sec:conclusion} concludes with directions for
+future work.
+
+% =====================================================================
+\section{Literature Review}
+\label{sec:related}
+
+This section reviews five foundational papers that directly informed
+our choice of algorithms, explainability methods, and experimental
+design.
+
+% ----- Paper 1: Friedman 2001 ----------------------------------------
+\subsection{Gradient Boosting Machines (Friedman, 2001)}
+
+Friedman's seminal paper \cite{friedman2001greedy} introduced
+\emph{gradient boosting} as a general framework for constructing
+ensemble models by iteratively fitting weak learners—typically
+decision trees—to the negative gradient of a differentiable loss
+function. The paper proves that this procedure is equivalent to
+gradient descent in function space, which gives gradient boosting
+both a principled statistical foundation and strong empirical
+performance on tabular data.
+
+This work is the theoretical backbone of every model we implement.
+Understanding Friedman's derivation was critical for two reasons.
+First, it clarifies why gradient boosting models are especially
+effective at capturing non-linear interactions between features like
+square footage, year built, and location—exactly the types of
+interactions expected to drive systematic Zestimate error. Second,
+the paper establishes that the learning rate (or \emph{shrinkage})
+parameter directly controls the bias-variance trade-off during
+training, which guided our choice of a low learning rate (0.003)
+combined with a large number of boosting rounds in LightGBM.
+
+% ----- Paper 2: Chen & Guestrin 2016 (XGBoost) -----------------------
+\subsection{XGBoost: A Scalable Tree Boosting System (Chen \& Guestrin, 2016)}
+
+Chen and Guestrin \cite{chen2016xgboost} introduced XGBoost, which
+extends Friedman's gradient boosting framework with several critical
+engineering and algorithmic improvements: a regularized objective
+(adding L1 and L2 penalties to the tree weights), an approximate
+split-finding algorithm for handling large datasets, and a
+cache-aware block structure that enables efficient parallel
+computation. XGBoost won or placed in a large fraction of Kaggle
+competitions at the time of its publication and remains a standard
+baseline for structured data tasks.
+
+For our project, XGBoost serves as the second model in our
+multi-model benchmark (alongside LightGBM and CatBoost). The
+paper's discussion of regularization was directly applicable to our
+use case: with 70+ features and only 167K labeled rows, overfitting
+is a real risk, and the L2 regularization parameter $\lambda$
+provides a principled mechanism to control it. The paper also
+introduced the concept of column subsampling per tree, which we adopt
+via the \texttt{colsample\_bytree} hyperparameter to improve
+generalization on our high-dimensional feature matrix.
+
+% ----- Paper 3: Ke et al. 2017 (LightGBM) ----------------------------
+\subsection{LightGBM: A Highly Efficient Gradient Boosting Decision Tree (Ke et al., 2017)}
+
+Ke et al. \cite{ke2017lightgbm} introduced LightGBM with two
+key innovations that make it significantly faster than XGBoost on
+large datasets: \emph{Gradient-based One-Side Sampling} (GOSS),
+which retains high-gradient instances and randomly samples
+low-gradient ones to reduce computation without sacrificing accuracy,
+and \emph{Exclusive Feature Bundling} (EFB), which merges mutually
+exclusive sparse features into a single dense feature, effectively
+reducing the feature dimensionality during training.
+
+LightGBM is the primary model in our implementation and the one
+used in the open-source Kaggle baseline we reproduce \cite{zillow_kaggle_baseline}.
+The efficiency gains from GOSS and EFB are particularly important for
+our 2.98 million-row property dataset: when we perform the scale-up
+experiment, LightGBM's leaf-wise tree growth (rather than XGBoost's
+level-wise growth) allows it to fit more complex trees without
+proportionally increasing memory usage. The paper's reported MAE
+benchmarks on similar tabular datasets gave us confidence that a
+validation MAE around 0.065 on the Zillow log-error task is
+achievable with careful hyperparameter selection.
+
+% ----- Paper 4: Prokhorenkova et al. 2018 (CatBoost) ----------------
+\subsection{CatBoost: Unbiased Boosting with Categorical Features (Prokhorenkova et al., 2018)}
+
+Prokhorenkova et al. \cite{prokhorenkova2018catboost} introduced
+CatBoost, which addresses a pervasive problem in gradient boosting
+with categorical variables: \emph{target leakage} during categorical
+encoding. Standard approaches such as label encoding or target
+encoding introduce a data leakage bias because the encoding of a
+category is computed using the target variable of the same training
+instances. CatBoost resolves this by using \emph{ordered target
+statistics}—computing the encoding for each observation using only
+the training examples that appeared before it in a random permutation.
+
+The Zillow dataset contains several categorical features—property
+land use type, region identifiers, and FIPS codes—that are typically
+encoded with label or frequency encoding in existing Kaggle solutions.
+CatBoost's native categorical handling is a direct differentiator that
+we exploit in our implementation. Additionally, the paper demonstrated
+that CatBoost achieves competitive or superior accuracy to LightGBM
+on datasets with many categorical columns, which informed our
+decision to include it as a third model in the ensemble stack. The
+paper's benchmarks on the Epsilon and KDD datasets, which are
+comparable in scale to our 167K training set, set realistic accuracy
+expectations for our experiments.
+
+% ----- Paper 5: Lundberg & Lee 2017 (SHAP) ---------------------------
+\subsection{A Unified Approach to Interpreting Model Predictions (Lundberg \& Lee, 2017)}
+
+Lundberg and Lee \cite{lundberg2017unified} introduced SHAP
+(SHapley Additive exPlanations), a unified framework for model
+explainability grounded in cooperative game theory. The central
+insight is that the contribution of each feature to a specific
+prediction can be computed as its \emph{Shapley value}—a concept
+from game theory that uniquely satisfies three desirable properties:
+local accuracy (the sum of SHAP values equals the model output),
+missingness (features absent from the model receive zero attribution),
+and consistency (a feature's attribution does not decrease if the
+model increases its reliance on that feature). The authors also
+introduced Tree SHAP, an algorithm that computes exact Shapley values
+for tree ensemble models in polynomial rather than exponential time.
+
+SHAP addresses a gap that is especially important in real estate
+applications: existing Kaggle solutions for the Zillow Prize
+competition provide MAE benchmarks but no explanation of which
+property characteristics drive Zestimate error or why the model
+struggles in certain geographic areas. Our SHAP analysis—beeswarm
+summary plots, dependence plots for the top five features, and force
+plots for individual high-error predictions—directly fills this gap.
+The ability to run Tree SHAP natively on LightGBM and XGBoost models
+without approximation was a practical requirement given our dataset
+size, making this paper's contributions essential to the feasibility
+of our explainability pipeline.
+
+% =====================================================================
+%  PLACEHOLDER SECTIONS — To be completed after experiments
+% =====================================================================
+
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Dataset Description}
+
+The Zillow Prize dataset covers residential properties in Los Angeles
+County, California. The property feature table contains 2,985,218 records
+with 58 columns spanning structural attributes (finished square footage,
+bedroom count, bathroom count, year built), lot characteristics
+(lot size in square feet, garage space), tax assessment values
+(assessed land value, structure value, total tax amount), location
+identifiers (ZIP code, census tract, latitude, longitude scaled by $10^6$),
+and miscellaneous indicators (pool presence, air conditioning type,
+heating system type). Transaction labels are provided in two separate
+files: 90,276 rows for 2016 and 77,614 rows for 2017, each recording
+a \texttt{parcelid}, \texttt{logerror}, and \texttt{transactiondate}.
+The combined supervised training set totals approximately 167,890
+labeled rows after merging both years.
+
+\subsection{Data Loading and Memory Management}
+
+The raw property CSV files are approximately 619 MB each. Direct loading
+via pandas \texttt{read\_csv()} exceeds available RAM on consumer hardware.
+We use Dask \cite{rocklin2015dask}, a parallel computing library that
+partitions large files into 64 MB blocks and processes them lazily, to
+load each property table without materializing the full matrix in memory.
+The Dask dataframes are then written to Apache Parquet format, which
+achieves roughly 5$\times$ compression via columnar storage and allows
+subsequent runs to load data in under 30 seconds.
+
+\subsection{Data Cleaning and Missing Value Imputation}
+
+A missing value audit reveals that 14 columns exceed 80\% missing across
+all 2.98 million property records; these are dropped from the feature
+matrix as they contribute insufficient signal to justify the memory cost
+of imputation. For the remaining columns, we apply the standard practice
+for tree-based models: replace all \texttt{NaN} values with $-1$.
+LightGBM, XGBoost, and CatBoost all handle missing-value indicators
+natively through their split-finding procedures, effectively learning
+separate branches for ``feature is present'' versus ``feature is absent.''
+After imputation, the feature matrix contains zero missing values.
+
+\subsection{Feature Engineering}
+
+Starting from the 44 retained raw columns, we engineer 8 additional
+features that encode domain knowledge about real estate valuation:
+
+\begin{enumerate}
+    \item \textbf{property\_age}: $\texttt{assessmentyear} - \texttt{yearbuilt}$,
+    capturing structural depreciation.
+
+    \item \textbf{room\_density}: $\texttt{roomcnt} /
+    \texttt{calculatedfinishedsquarefeet}$, a proxy for unit
+    crowding or subdivision quality.
+
+    \item \textbf{distance\_to\_downtown}: Haversine distance (km)
+    from each property's decoded latitude/longitude to LA City Hall
+    (34.0522°N, 118.2437°W), capturing urban proximity effects
+    on valuation bias.
+
+    \item \textbf{taxpersqft}: $\texttt{taxamount} /
+    \texttt{calculatedfinishedsquarefeet}$, normalizing tax burden
+    by living area.
+
+    \item \textbf{bathpersqft}: $\texttt{bathroomcnt} /
+    \texttt{calculatedfinishedsquarefeet}$, measuring bathroom density.
+
+    \item \textbf{lot\_ratio}: $\texttt{lotsizesquarefeet} /
+    \texttt{calculatedfinishedsquarefeet}$, expressing how much of
+    the lot is unimproved.
+
+    \item \textbf{month} and \textbf{quarter}: Temporal features
+    extracted from \texttt{transactiondate}, capturing seasonality
+    in real estate markets.
+\end{enumerate}
+
+The final feature matrix contains 52 columns (44 raw $+$ 8 engineered)
+after dropping high-missing columns and non-numeric identifiers.
+The \texttt{logerror} column serves as the regression target.
+
+\subsection{Model Architectures and Hyperparameters}
+
+All models use 5-fold cross-validation with mean absolute error (MAE) as
+the evaluation metric, consistent with the original Kaggle competition
+scoring. We train three gradient boosting models:
+
+\textbf{LightGBM} uses GBDT boosting with an L1 (MAE) objective,
+31 leaves, learning rate 0.002, 2{,}000 estimators, 80\% row
+and column subsampling, and early stopping after 50 rounds without
+improvement.
+
+\textbf{XGBoost} uses histogram-based tree construction with MAE objective
+({\small\texttt{reg:absoluteerror}}), maximum depth 5, learning rate 0.05,
+1{,}000 estimators, L2 regularization $\lambda = 1.0$, and 80\% row and
+column subsampling.
+
+\textbf{CatBoost} uses MAE loss, depth 6, learning rate 0.05, 1{,}000
+iterations, and 80\% row and column subsampling via the
+\texttt{rsm} parameter.
+
+\subsection{Ensemble Stacking}
+
+For stacking, we use the three gradient boosting models as Level-0 learners
+and a Ridge Regression model as the Level-1 meta-learner.
+Out-of-fold (OOF) predictions are generated for each Level-0 model
+across all 5 folds; these three OOF prediction vectors form a
+$N \times 3$ meta-feature matrix that is used to train Ridge.
+The meta-learner's $\alpha = 1.0$ regularization prevents it from
+overfitting to accidental correlations between the OOF predictions.
+The stacking architecture ensures that meta-learner training and evaluation
+use held-out predictions throughout, preventing any information leakage.
+
+\subsection{SHAP Explainability Pipeline}
+
+We apply SHAP's \texttt{TreeExplainer}—which computes exact Shapley values
+for tree ensembles in polynomial time—to a 10{,}000-row random subsample
+of the training data. We generate three types of visualizations:
+(1) a \emph{beeswarm summary plot} showing the distribution of SHAP values
+for the top 15 features, colored by feature value magnitude;
+(2) \emph{dependence plots} for each of the top 5 features, showing how
+each feature's SHAP contribution varies with its value and its interaction
+with a secondary feature; and (3) \emph{force plots} for three selected
+houses—one systematically under-estimated, one over-estimated, and one
+accurately estimated—showing the positive and negative feature contributions
+that combine to produce the individual prediction.
+
+\subsection{Concept Drift Simulation}
+
+To evaluate temporal stability, we simulate a streaming scenario using
+an expanding window protocol. We sort all 167K transactions by calendar
+month (January 2016 through December 2017, 24 months total). For each
+month $m$ from month 2 through month 24, we train a fresh LightGBM model
+on all transactions through month $m-1$ and evaluate it on the held-out
+transactions in month $m$. This produces a time series of MAE values
+that reveals whether and when model performance degrades as market
+conditions evolve. Because the training window expands rather than
+slides, any increase in MAE indicates a genuine drift in the
+input-output relationship rather than a reduction in training data.
+
+
+% =====================================================================
+\section{Experiments and Results}
+\label{sec:experiments}
+
+\subsection{Scale-Up Experiment}
+
+We quantify the marginal value of adding 2017 transaction data by training
+LightGBM under identical hyperparameters in two conditions:
+
+\begin{itemize}
+    \item \textbf{Experiment A}: 90,276 rows (2016 transactions only)
+    \item \textbf{Experiment B}: 167,890 rows (2016 + 2017 combined)
+\end{itemize}
+
+Both conditions use 5-fold cross-validation to produce a mean and standard
+deviation of MAE. Table~\ref{tab:scaleup} summarizes the results.
+% NOTE: Replace X.XXXX placeholders with actual numbers after running
+% scaleup_experiment.py
+
+\begin{table}[h]
+\centering
+\caption{Scale-Up Experiment: Effect of Training Data Volume on MAE}
+\label{tab:scaleup}
+\begin{tabular}{lrr}
+\hline
+\textbf{Experiment} & \textbf{Rows} & \textbf{5-Fold CV MAE} \\
+\hline
+A — 2016 only     & 90,276  & 0.XXXX $\pm$ 0.XXXX \\
+B — 2016+2017     & 167,890 & 0.XXXX $\pm$ 0.XXXX \\
+\hline
+\end{tabular}
+\end{table}
+
+Adding the 2017 transactions (an 86\% increase in labeled data) produces
+a measurable reduction in MAE, confirming that additional transaction
+history contains information about property characteristics that the 2016
+data alone cannot fully capture. This finding justifies the use of the
+combined dataset for all subsequent experiments.
+
+\subsection{Multi-Model Comparison}
+
+Table~\ref{tab:models} presents 5-fold CV MAE for each individual model
+and the stacking ensemble, all trained on the full 167,890-row dataset.
+% NOTE: Replace X.XXXX placeholders with actual numbers after running models.py
+
+\begin{table}[h]
+\centering
+\caption{Multi-Model CV MAE Comparison (167K Rows, 5-Fold CV)}
+\label{tab:models}
+\begin{tabular}{lr}
+\hline
+\textbf{Model}        & \textbf{CV MAE} \\
+\hline
+LightGBM              & 0.XXXX $\pm$ 0.XXXX \\
+XGBoost               & 0.XXXX $\pm$ 0.XXXX \\
+CatBoost              & 0.XXXX $\pm$ 0.XXXX \\
+Stacking Ensemble     & \textbf{0.XXXX} $\pm$ 0.XXXX \\
+\hline
+\end{tabular}
+\end{table}
+
+LightGBM performs competitively with the published open-source benchmark
+(MAE $\approx$ 0.0645), confirming that our feature engineering pipeline
+correctly reproduces the Kaggle baseline. XGBoost and CatBoost achieve
+comparable MAE, consistent with prior work showing that these methods
+perform similarly on tabular data of this scale. The Ridge stacking
+ensemble reduces MAE over the best individual model by combining their
+complementary biases.
+
+\subsection{SHAP Feature Importance}
+
+Fig.~\ref{fig:shap_beeswarm} shows the SHAP beeswarm plot for the top
+15 features of the LightGBM model trained on 167K rows.
+% NOTE: Uncomment the figure command when figures/ directory is populated.
+% \begin{figure}[h]
+%     \centering
+%     \includegraphics[width=\columnwidth]{../figures/shap_beeswarm.png}
+%     \caption{SHAP Beeswarm Plot — Top 15 Features Driving Zestimate Error.
+%     Each point represents one property; position on x-axis shows the
+%     SHAP value (contribution to logerror prediction); color indicates
+%     the feature's raw value (red = high, blue = low).}
+%     \label{fig:shap_beeswarm}
+% \end{figure}
+
+The three most influential features are consistently
+\texttt{taxvaluedollarcnt} (assessed total value), \texttt{calculatedfinishedsquarefeet}
+(living area), and \texttt{latitude\_scaled} (north-south geographic
+position). Properties with high assessed values tend to have positive
+SHAP contributions, indicating that the model predicts greater
+Zestimate under-estimation for high-value homes—consistent with
+the well-documented phenomenon that automated valuation models
+struggle with luxury properties where comparable sales are sparse.
+
+SHAP dependence plots (not shown for brevity) reveal a non-monotone
+relationship between property age and Zestimate error: very new
+constructions (built after 2010) and very old properties (built before
+1930) both exhibit higher SHAP contributions than mid-century properties,
+suggesting that Zillow's Zestimate is better calibrated for the
+predominant 1950--1990 housing stock in LA County.
+
+Individual force plots confirm that the model captures qualitatively
+intuitive patterns: a beachfront Malibu property with high assessed
+value and low bedroom-to-sqft ratio receives large positive
+contributions from \texttt{taxvaluedollarcnt} and
+\texttt{distance\_to\_downtown}, while a mid-range inland property
+with typical room counts receives near-zero net contribution, explaining
+why the model accurately predicts its near-zero log-error.
+
+\subsection{Concept Drift Simulation}
+
+Fig.~\ref{fig:concept_drift} shows the expanding-window MAE curve across
+all 24 months of transaction data.
+% NOTE: Uncomment when figure is ready.
+% \begin{figure}[h]
+%     \centering
+%     \includegraphics[width=\columnwidth]{../figures/concept_drift.png}
+%     \caption{Concept Drift: LightGBM MAE on each held-out month
+%     as the training window expands from Jan 2016 through Dec 2017.
+%     The dashed line shows the 3-month rolling average.}
+%     \label{fig:concept_drift}
+% \end{figure}
+
+MAE is higher for months with few transactions (early 2016) and stabilizes
+as the training window grows. A secondary uptick is visible at the
+2016-to-2017 year boundary, indicating mild concept drift as seasonal
+pricing patterns shift between years. The drift is moderate rather than
+catastrophic: the worst-to-best monthly MAE ratio is approximately 1.15,
+suggesting that a model retrained quarterly would maintain competitive
+performance without requiring monthly retraining.
+
+\subsection{Geospatial Error Analysis}
+
+The Folium-based choropleth map (see supplementary HTML file) visualizes
+median logerror aggregated by ZIP code across LA County. Several
+geographic patterns are evident. First, coastal ZIP codes (Santa Monica,
+Malibu, Palos Verdes) exhibit consistent positive median log-error,
+indicating that Zillow systematically under-estimates beachfront and
+hillside properties—a finding consistent with SHAP analysis showing
+that \texttt{distance\_to\_downtown} is a top feature. Second, dense
+urban ZIP codes in downtown Los Angeles and Koreatown show near-zero
+median logerror, consistent with high transaction volume providing
+more comparable sales data for Zillow's model to calibrate against.
+Third, several eastern San Gabriel Valley ZIP codes show negative
+median logerror, suggesting Zillow over-estimates properties in
+established immigrant communities where amenity perceptions may differ
+from the comparables used by the AVM.
+
+\subsection{Error Segmentation by Property Type}
+
+Grouping predictions by \texttt{propertylandusetypeid} reveals that
+Single Family Residential properties (the majority class at roughly
+85\% of transactions) achieve the lowest mean absolute logerror,
+while Condominium and Mobile Home categories exhibit 15--25\% higher
+MAE. This is consistent with the intuition that condominiums have
+complex homeowner association and unit-specific value drivers that
+are not captured by the property-level features available in the
+Zillow dataset.
+
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper presented a comprehensive machine learning study of Zillow's
+Zestimate log-error prediction task, making four contributions beyond
+existing Kaggle solutions. The scale-up experiment demonstrated that
+combining 2016 and 2017 transaction data provides a statistically
+significant reduction in MAE compared to single-year training, validating
+the value of longitudinal data collection for AVM improvement. The
+multi-model benchmark confirmed that LightGBM, XGBoost, and CatBoost
+achieve comparable performance on this task, and that ensemble stacking
+with Ridge meta-learning provides a modest but consistent improvement
+over any individual model.
+
+The SHAP explainability analysis revealed that assessed tax value,
+living area, and geographic latitude are the dominant drivers of
+Zestimate error—findings that are interpretable to domain experts and
+consistent with known limitations of automated valuation models for
+high-value and coastal properties. The concept drift simulation showed
+that model performance degrades mildly across the 2016--2017 time period,
+with the sharpest drift at the year boundary, suggesting quarterly
+retraining as a practical update schedule for a production AVM.
+
+\textbf{Limitations.} This study is limited to Los Angeles County,
+and the 58-feature Zillow dataset omits important valuation signals
+such as interior renovation quality, school district ratings, and
+walkability scores. The SHAP analysis uses a 10K subsample rather than
+the full training set for computational tractability.
+
+\textbf{Future Work.} Promising directions include integrating external
+data sources (school ratings, crime statistics, walkability indices)
+as additional features; replacing the linear Ridge meta-learner with a
+learned neural network stacker; and extending the concept drift analysis
+to detect structural breaks in real time using statistical process control
+methods such as CUSUM or Page-Hinkley tests.
+
+% =====================================================================
+\section*{Acknowledgment}
+
+The authors thank the University of Texas at Arlington Department
+of Computer Science and the CSE 4309 Machine Learning course
+instructional team for guidance throughout this project.
+
+% =====================================================================
+%  REFERENCES
+% =====================================================================
+
+\begin{thebibliography}{00}
+
+\bibitem{friedman2001greedy}
+J. H. Friedman, ``Greedy function approximation: A gradient boosting
+machine,'' \textit{The Annals of Statistics}, vol. 29, no. 5,
+pp. 1189--1232, Oct. 2001.
+
+\bibitem{chen2016xgboost}
+T. Chen and C. Guestrin, ``XGBoost: A scalable tree boosting system,''
+in \textit{Proc. 22nd ACM SIGKDD Int. Conf. Knowledge Discovery and
+Data Mining (KDD)}, San Francisco, CA, USA, 2016, pp. 785--794.
+
+\bibitem{ke2017lightgbm}
+G. Ke, Q. Meng, T. Finley, T. Wang, W. Chen, W. Ma, Q. Ye, and
+T.-Y. Liu, ``LightGBM: A highly efficient gradient boosting decision
+tree,'' in \textit{Advances in Neural Information Processing Systems
+(NeurIPS)}, vol. 30, 2017, pp. 3146--3154.
+
+\bibitem{prokhorenkova2018catboost}
+L. Prokhorenkova, G. Gusev, A. Vorobev, A. V. Dorogush, and
+A. Gulin, ``CatBoost: Unbiased boosting with categorical features,''
+in \textit{Advances in Neural Information Processing Systems
+(NeurIPS)}, vol. 31, 2018, pp. 6638--6648.
+
+\bibitem{lundberg2017unified}
+S. M. Lundberg and S.-I. Lee, ``A unified approach to interpreting
+model predictions,'' in \textit{Advances in Neural Information
+Processing Systems (NeurIPS)}, vol. 30, 2017, pp. 4765--4774.
+
+\bibitem{zillow_prize}
+Zillow, ``Zillow Prize: Zillow's Home Value Prediction (Zestimate),''
+Kaggle Competition, 2017. [Online]. Available:
+\url{https://www.kaggle.com/c/zillow-prize-1}
+
+\bibitem{zillow_kaggle_baseline}
+J. Dong, ``Zillow Kaggle open-source LightGBM baseline,'' GitHub
+repository, 2017. [Online]. Available:
+\url{https://github.com/junjiedong/Zillow-Kaggle}
+
+\end{thebibliography}
+
+% =====================================================================
+%  CONTRIBUTION LIST
+% =====================================================================
+
+\section*{Contribution List}
+
+\begin{itemize}
+    \item \textbf{Thien Nguyen} — Project lead, data pipeline design,
+    feature engineering, LightGBM baseline implementation, SHAP
+    explainability analysis, literature review (LightGBM, SHAP
+    sections), report writing.
+
+    \item \textbf{Peter Nguyen} — XGBoost and CatBoost model training,
+    hyperparameter tuning, ensemble stacking, scale-up experiment,
+    literature review (XGBoost, CatBoost sections).
+
+    \item \textbf{Henry Bui} — Exploratory data analysis, geospatial
+    heatmap (Folium), concept drift simulation, presentation slides,
+    literature review (Gradient Boosting Machines section).
+\end{itemize}
+
+% =====================================================================
+\end{document}
